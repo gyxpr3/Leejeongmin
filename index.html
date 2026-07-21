@@ -6,6 +6,7 @@
 <title>전자 출석 서명부</title>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-database-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
 <script src="https://t1.kakaocdn.net/kakao_js_sdk/2.7.4/kakao.min.js" crossorigin="anonymous"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -97,8 +98,7 @@
   }
   .confirm-banner.show{ display:block; }
 
-  .recent-list{ margin-top:18px; }
-  .recent-list summary{ cursor:pointer; font-size:12.5px; color:var(--ink-soft); font-weight:700; }
+  .recent-list-static{ margin-top:18px; font-size:12.5px; color:var(--ink); text-align:center; }
   .recent-names{ display:flex; flex-wrap:wrap; gap:6px; margin-top:10px; }
   .recent-names span{
     font-size:12px; padding:4px 10px; background:rgba(31,58,95,0.08); border-radius:20px; color:var(--ink);
@@ -214,10 +214,9 @@
     <button id="submitBtn" class="submit-btn accent">서명 제출하기</button>
     <div class="confirm-banner" id="confirmBanner"></div>
 
-    <details class="recent-list">
-      <summary>오늘 서명한 사람 보기 (<span id="recentCount">0</span>명)</summary>
-      <div class="recent-names" id="recentNames"></div>
-    </details>
+    <div class="recent-list-static">
+      오늘 서명 인원: <b id="recentCount">0</b>명 <span style="color:var(--ink-soft); font-size:11.5px;">(이름·서명은 선생님만 확인 가능)</span>
+    </div>
   </div>
 
   <details class="admin">
@@ -242,17 +241,36 @@
       </div>
 
       <div class="admin-section">
-        <h3>날짜별 서명 기록 조회 (실시간)</h3>
-        <div class="meta-row">
-          <div class="meta-field"><label>조회할 날짜</label><input type="date" id="viewDate" /></div>
+        <h3>👩‍🏫 선생님 로그인</h3>
+        <div id="teacherLoggedOut">
+          <div class="meta-row">
+            <div class="meta-field"><label>이메일</label><input type="text" id="teacherEmail" placeholder="선생님 이메일" autocomplete="off" /></div>
+            <div class="meta-field"><label>비밀번호</label><input type="password" id="teacherPassword" placeholder="비밀번호" /></div>
+          </div>
+          <button id="teacherLoginBtn" type="button" class="accent">로그인</button>
+          <p style="font-size:11.5px; color:var(--ink-soft); margin-top:8px;">로그인해야 아래 "날짜별 서명 기록"(이름·서명)을 볼 수 있어요. 계정은 Firebase 콘솔의 Authentication에서 미리 만들어 둔 것을 사용합니다.</p>
         </div>
-        <table>
-          <thead><tr><th>이름</th><th>시각</th><th>서명</th><th></th></tr></thead>
-          <tbody id="recordsBody"><tr class="empty-row"><td colspan="4">불러오는 중…</td></tr></tbody>
-        </table>
-        <div class="toolbar">
-          <button id="printBtn" type="button">🖨 인쇄 / PDF 저장</button>
-          <button id="resetDateBtn" class="accent" type="button">이 날짜 기록 전체 삭제</button>
+        <div id="teacherLoggedIn" style="display:none;">
+          <span class="kakao-status on" id="teacherEmailLabel">로그인됨</span>
+          <button id="teacherLogoutBtn" type="button" style="margin-left:8px;">로그아웃</button>
+        </div>
+      </div>
+
+      <div class="admin-section">
+        <h3>날짜별 서명 기록 조회 (실시간)</h3>
+        <div id="recordsLocked" style="font-size:13px; color:var(--ink-soft); padding:14px 0;">🔒 위에서 선생님 로그인을 하셔야 이름·시각·서명 기록을 볼 수 있어요.</div>
+        <div id="recordsUnlocked" style="display:none;">
+          <div class="meta-row">
+            <div class="meta-field"><label>조회할 날짜</label><input type="date" id="viewDate" /></div>
+          </div>
+          <table>
+            <thead><tr><th>이름</th><th>시각</th><th>서명</th><th></th></tr></thead>
+            <tbody id="recordsBody"><tr class="empty-row"><td colspan="4">불러오는 중…</td></tr></tbody>
+          </table>
+          <div class="toolbar">
+            <button id="printBtn" type="button">🖨 인쇄 / PDF 저장</button>
+            <button id="resetDateBtn" class="accent" type="button">이 날짜 기록 전체 삭제</button>
+          </div>
         </div>
       </div>
 
@@ -348,23 +366,86 @@
   const dbStatusText = $('dbStatusText');
   const submitBtn = $('submitBtn');
 
+  let isConnected = false;
+  let isAuthed = false;
+  let isTeacher = false;
+  function refreshStatus(){
+    if(isConnected && isAuthed){
+      dbStatusEl.classList.remove('bad');
+      dbStatusText.textContent = '실시간 서버에 연결됨 — 모든 사람과 공유됩니다';
+      submitBtn.disabled = false;
+    } else if(!db){
+      dbStatusEl.classList.add('bad');
+      dbStatusText.textContent = '데이터베이스 연결 실패 — 기록이 저장되지 않습니다';
+      submitBtn.disabled = true;
+    } else {
+      dbStatusEl.classList.add('bad');
+      dbStatusText.textContent = '서버 연결 대기 중… (인터넷 연결을 확인해 주세요)';
+      submitBtn.disabled = true;
+    }
+  }
+
+  function isPasswordUser(user){
+    return !!(user && user.providerData && user.providerData.some(p => p.providerId === 'password'));
+  }
+
+  function updateTeacherUI(user){
+    const loggedOutEl = $('teacherLoggedOut');
+    const loggedInEl = $('teacherLoggedIn');
+    const lockedEl = $('recordsLocked');
+    const unlockedEl = $('recordsUnlocked');
+    if(isTeacher){
+      loggedOutEl.style.display = 'none';
+      loggedInEl.style.display = 'block';
+      $('teacherEmailLabel').textContent = '로그인됨: ' + (user.email || '');
+      lockedEl.style.display = 'none';
+      unlockedEl.style.display = 'block';
+      subscribeViewDate(viewDateInput.value || today);
+    } else {
+      loggedOutEl.style.display = 'block';
+      loggedInEl.style.display = 'none';
+      lockedEl.style.display = 'block';
+      unlockedEl.style.display = 'none';
+      if(currentViewRef){ currentViewRef.off(); currentViewRef = null; }
+    }
+  }
+
   if(db){
     db.ref('.info/connected').on('value', (snap) => {
-      if(snap.val() === true){
-        dbStatusEl.classList.remove('bad');
-        dbStatusText.textContent = '실시간 서버에 연결됨 — 모든 사람과 공유됩니다';
-        submitBtn.disabled = false;
-      } else {
-        dbStatusEl.classList.add('bad');
-        dbStatusText.textContent = '서버 연결 대기 중… (인터넷 연결을 확인해 주세요)';
-        submitBtn.disabled = true;
-      }
+      isConnected = (snap.val() === true);
+      refreshStatus();
     });
+    try{
+      firebase.auth().onAuthStateChanged((user) => {
+        isAuthed = !!user;
+        isTeacher = isPasswordUser(user);
+        refreshStatus();
+        updateTeacherUI(user);
+      });
+      firebase.auth().signInAnonymously().catch((err) => {
+        console.error('익명 로그인 실패', err);
+      });
+    }catch(e){
+      console.error('Firebase Auth 초기화 실패', e);
+    }
   } else {
-    dbStatusEl.classList.add('bad');
-    dbStatusText.textContent = '데이터베이스 연결 실패 — 기록이 저장되지 않습니다';
-    submitBtn.disabled = true;
+    refreshStatus();
   }
+
+  $('teacherLoginBtn').addEventListener('click', () => {
+    const email = $('teacherEmail').value.trim();
+    const pw = $('teacherPassword').value;
+    if(!email || !pw){ showToast('이메일과 비밀번호를 입력해 주세요.'); return; }
+    firebase.auth().signInWithEmailAndPassword(email, pw)
+      .then(() => { showToast('로그인되었습니다.'); $('teacherPassword').value = ''; })
+      .catch((err) => { showToast('로그인 실패: ' + (err.message || err.code)); });
+  });
+  $('teacherLogoutBtn').addEventListener('click', () => {
+    firebase.auth().signOut().then(() => {
+      firebase.auth().signInAnonymously().catch(()=>{});
+      showToast('로그아웃되었습니다.');
+    });
+  });
 
   const today = todayStr();
 
@@ -480,6 +561,7 @@
 
     try{
       await db.ref('attendance/' + today).push().set(entry);
+      db.ref('attendanceCount/' + today).transaction((cur) => (cur || 0) + 1);
       $('nameInput').value = '';
       clearCanvas();
       const banner = $('confirmBanner');
@@ -495,19 +577,11 @@
     submitBtn.textContent = '서명 제출하기';
   });
 
-  // ================= recent list (today, live) =================
-  const recentNamesEl = $('recentNames');
+  // ================= public count (today, live — no names, no signatures) =================
   const recentCountEl = $('recentCount');
-  let todayEntries = {};
-
   if(db){
-    db.ref('attendance/' + today).on('value', (snap) => {
-      todayEntries = snap.val() || {};
-      const entries = Object.values(todayEntries);
-      recentCountEl.textContent = entries.length;
-      recentNamesEl.innerHTML = entries
-        .sort((a,b) => (a.submittedAt||0) - (b.submittedAt||0))
-        .map(e => `<span>${escapeHtml(e.name)} · ${e.time}</span>`).join('');
+    db.ref('attendanceCount/' + today).on('value', (snap) => {
+      recentCountEl.textContent = snap.val() || 0;
     });
   }
 
@@ -669,7 +743,6 @@
   loadKakaoSettings();
   renderQr();
   resizeCanvas();
-  subscribeViewDate(today);
   if(typeof Kakao !== 'undefined' && kakaoJsKeyInput.value.trim()){
     if(ensureKakaoInit() && Kakao.Auth.getAccessToken()) setKakaoStatus(true);
   }
